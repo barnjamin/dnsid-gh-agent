@@ -1,0 +1,16 @@
+{
+  "name": "dnsid-gh-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DNSid C2SP tiled transparency log hosted on GitHub Pages for pages.dnsid-gh.com",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "tlog": "./tlog"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
