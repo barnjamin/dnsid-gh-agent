@@ -6,9 +6,11 @@ The entity signs the `_dnsid.agent.dnsid-gh.com` TXT record. It identifies the a
 
 `./tlog append` uses the DNSid TypeScript SDK to verify the event against the stream history. It writes C2SP entry and hash tiles under `docs/tlog/tile/`. The log key signs the tree size and root hash. A separate witness key cosigns the [checkpoint](docs/tlog/checkpoint) with a timestamp.
 
-The [refresh workflow](.github/workflows/cosign-tlog.yml) runs every 15 minutes and on checkpoint pushes to `main`. It uses `TLOG_WITNESS_KEY` to refresh the timestamp and `TLOG_PUSH_TOKEN` to push the checkpoint so Pages redeploys. Keep the entity and operational private keys out of Actions. The same operator controls both the log and the witness, so the witness is not independent.
+The [entity witness workflow](https://github.com/barnjamin/dnsid-gh-entity/actions/workflows/witness.yml) runs on a 15-minute schedule or by manual dispatch. It verifies the existing signed checkpoint against a pinned policy and recomputes the previous root from the current entries. It rejects rollbacks and conflicting histories, then saves the refreshed checkpoint in the entity repository before pushing it here.
 
-If [live verification](README.md#verify-the-identity) reports a stale checkpoint, check [Actions](https://github.com/barnjamin/dnsid-gh-agent/actions) for a successful refresh followed by a Pages deployment. The live check allows 30 minutes by default. The CLI prints the timestamp from your local checkout.
+Only the entity repository needs `TLOG_WITNESS_KEY` and `TLOG_PUSH_TOKEN`. The same GitHub account controls both repositories. This workflow refreshes already witnessed checkpoints; it does not provide an independent C2SP witness service for new appends.
+
+If [live verification](README.md#verify-the-identity) reports a stale checkpoint, check the entity workflow above, then check the [agent Pages deployment](https://github.com/barnjamin/dnsid-gh-agent/actions). The live check allows 30 minutes by default. The CLI prints the timestamp from your local checkout.
 
 ## Trust and verification
 
