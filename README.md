@@ -24,9 +24,12 @@ Expect `VALID` and `ACTIVE`. See [how the log works](TLOG_DESIGN.md) for trust o
 
 ## TODO
 
-- [ ] Design an independently operated GitHub Actions witness that complies with [C2SP tlog-witness](https://c2sp.org/tlog-witness). Compare polling with `repository_dispatch` for triggering submissions to `POST /add-checkpoint`.
+- [ ] Enable DNSSEC for `dnsid-gh.com`. Evaluate Cloudflare DNS, verify the zone records before switching nameservers, then publish the DS record at the registrar and check the chain of trust.
+- [ ] Separate the log signing key from the agent's operational key. Plan the policy transition so verifiers can validate existing checkpoints and the agent can rotate its key independently.
+- [ ] Add a local trust-policy option to `./tlog verify --published`. Pin the log key, witness keys, and quorum from a trusted file. Reject a published policy that substitutes keys or weakens quorum.
+- [ ] Make the witness forkable under a different GitHub account. Provide a setup command (e.g. `make witness-init`) to generate a fresh key outside the checkout, install the private key as a secret in the fork, and export only the public verifier key. Pin the initial checkpoint independently.
+- [ ] Implement submissions to that witness under [C2SP tlog-witness](https://c2sp.org/tlog-witness). Compare polling with `repository_dispatch` for triggering submissions to `POST /add-checkpoint`.
   - The witness owner controls the signing key and stores the last accepted checkpoint outside this repository.
   - Before every signature, verify the log origin and signature against a pinned key. Reject smaller trees and same-size trees with different roots. Allow a timestamp refresh for the same size and root. For growth, require a valid Merkle consistency proof from the last accepted checkpoint.
   - Serialize updates and persist the accepted checkpoint before returning a `cosignature/v1` signature. Handle HTTP 409 size mismatches by rebuilding the proof from the witness's reported size.
   - Verify the cosignature before publication. Require the independent witness in the verifier policy and distribute its public key independently of this repository.
-- [ ] Update `dnsid-gh-entity/docs/status/agent.dnsid-gh.com.json` after a verified revocation or retirement. Set `lastTransitionAt` to the event time. Until automated, the entity must update this file manually.
