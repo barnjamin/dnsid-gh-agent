@@ -3,10 +3,10 @@
     {
       "kty": "OKP",
       "crv": "Ed25519",
-      "x": "aSS9wdpiZC2OIBzc-mOnxJFJkJBcUk14Z3WhMSACrgU",
-      "kid": "37KWb3L3qO20P_KUR8iKMUYI4_eyaqwjMwYqAj0M4Lg",
-      "use": "sig",
-      "alg": "EdDSA"
+      "x": "1EfZ2wND383WEblLiXv06BIIM3CP0Pt_NsUFGMPt7yg",
+      "kid": "OEqrgCz75WK7fALSATGo_TZ760lnuCrXTrBQazuJY5Y",
+      "alg": "EdDSA",
+      "use": "sig"
     }
   ]
 }

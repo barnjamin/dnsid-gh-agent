@@ -5,3 +5,4 @@
 *private*.json
 .dnsid/
 .tlog-keys/
+node_modules/

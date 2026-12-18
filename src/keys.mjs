@@ -1,7 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { canonicalizeJSON, parseStrictJSONObject } from './jcs.mjs';
+import { canonicalBytes, parseJsonNoDuplicateMembers } from '@dnsid-ai/log-c2sp-tlog';
+
+function parseStrictJSONObject(text) {
+  const obj = parseJsonNoDuplicateMembers(Buffer.from(text));
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('expected a key object');
+  return obj;
+}
 
 export const NOTE_ALG_ED25519 = 0x01;
 export const NOTE_ALG_COSIG_V1 = 0x04;
@@ -46,7 +52,7 @@ export function jwkThumbprint(jwk) {
   } else {
     throw new Error(`keys: unsupported JWK kty ${JSON.stringify(jwk.kty)}`);
   }
-  return base64UrlEncode(sha256(canonicalizeJSON(members)));
+  return base64UrlEncode(sha256(canonicalBytes(members)));
 }
 
 /**
@@ -190,40 +196,6 @@ export function formatNoteSignerKey(name, seed32) {
   const keyHash = computeNoteKeyHash(name, NOTE_ALG_ED25519, pub);
   const body = Buffer.concat([Buffer.from([NOTE_ALG_ED25519]), seed32]).toString('base64');
   return `PRIVATE+KEY+${name}+${keyHash.toString('hex')}+${body}`;
-}
-
-export function parseNoteVerifierKey(vkey) {
-  if (typeof vkey !== 'string') throw new Error('keys: verifier key must be a string');
-  const first = vkey.indexOf('+');
-  const second = first >= 0 ? vkey.indexOf('+', first + 1) : -1;
-  if (first <= 0 || second <= first + 1) {
-    throw new Error(`keys: malformed verifier key ${JSON.stringify(vkey)}`);
-  }
-  const name = vkey.slice(0, first);
-  const hashHex = vkey.slice(first + 1, second);
-  const b64 = vkey.slice(second + 1);
-  if (!/^[0-9a-f]{8}$/.test(hashHex)) {
-    throw new Error('keys: invalid verifier key hash');
-  }
-  const decoded = Buffer.from(b64, 'base64');
-  if (decoded.toString('base64') !== b64 || decoded.length !== 33) {
-    throw new Error('keys: invalid verifier key payload');
-  }
-  const alg = decoded[0];
-  const rawPub = decoded.subarray(1);
-  const expectedHash = computeNoteKeyHash(name, alg, rawPub).toString('hex');
-  if (expectedHash !== hashHex) {
-    throw new Error(`keys: verifier key hash mismatch (got ${hashHex}, want ${expectedHash})`);
-  }
-  return {
-    name,
-    alg,
-    keyHash: Buffer.from(hashHex, 'hex'),
-    keyHashHex: hashHex,
-    rawPub,
-    publicKey: ed25519PublicKeyFromRaw(rawPub),
-    vkey,
-  };
 }
 
 export function parseNoteSignerKey(skey) {
@@ -463,51 +435,10 @@ export function loadEd25519NoteSigner(source, expectedName, opts = {}) {
 }
 
 /**
- * Sign canonical DNSid lifecycle payload bytes, returning unpadded base64url signature.
+ * Return raw signature bytes for the SDK KeyProvider interface.
  */
-export function signLifecyclePayload(loadedPrivateKey, payloadBytes) {
-  if (loadedPrivateKey.kty === 'OKP' && loadedPrivateKey.crv === 'Ed25519') {
-    const sig = crypto.sign(null, payloadBytes, loadedPrivateKey.privateKey);
-    return base64UrlEncode(sig);
-  }
-  if (loadedPrivateKey.kty === 'EC' && loadedPrivateKey.crv === 'P-256') {
-    const sig = crypto.sign('sha256', payloadBytes, {
-      key: loadedPrivateKey.privateKey,
-      dsaEncoding: 'ieee-p1363',
-    });
-    if (sig.length !== 64) {
-      throw new Error('keys: unexpected ES256 signature length');
-    }
-    return base64UrlEncode(sig);
-  }
-  throw new Error(`keys: unsupported signing key type ${loadedPrivateKey.kty}/${loadedPrivateKey.crv}`);
-}
-
-/**
- * Verify a DNSid lifecycle signature (unpadded base64url) against a public JWK.
- */
-export function verifyLifecycleSignature(publicJwk, payloadBytes, sigB64Url) {
-  if (!publicJwk || typeof sigB64Url !== 'string' || sigB64Url === '') {
-    return false;
-  }
-  let sig;
-  try {
-    sig = base64UrlDecode(sigB64Url);
-  } catch {
-    return false;
-  }
-  try {
-    const pub = crypto.createPublicKey({ key: publicJwk, format: 'jwk' });
-    if (publicJwk.kty === 'OKP' && publicJwk.crv === 'Ed25519') {
-      if (sig.length !== 64) return false;
-      return crypto.verify(null, payloadBytes, pub, sig);
-    }
-    if (publicJwk.kty === 'EC' && publicJwk.crv === 'P-256') {
-      if (sig.length !== 64) return false;
-      return crypto.verify('sha256', payloadBytes, { key: pub, dsaEncoding: 'ieee-p1363' }, sig);
-    }
-    return false;
-  } catch {
-    return false;
-  }
+export function signLifecyclePayload(key, bytes) {
+  if (key.crv === 'Ed25519') return crypto.sign(null, bytes, key.privateKey);
+  if (key.crv === 'P-256') return crypto.sign('sha256', bytes, { key: key.privateKey, dsaEncoding: 'ieee-p1363' });
+  throw new Error('unsupported lifecycle key');
 }

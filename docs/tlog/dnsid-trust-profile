@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "scope": "public",
+  "log_prefix": "https://agent.dnsid-gh.com/tlog",
+  "tlog_policy": "log agent.dnsid-gh.com/tlog+a1d49965+AdRH2dsDQ9/N1hG5S4l79OgSCDNwj9D7fzbFBRjD7e8o\nwitness self witness.agent.dnsid-gh.com/tlog+df868487+BGKeujnCPL69OLcVBg4M6yOVSeE4akDnufUflFBnTbAJ\nquorum self\n",
+  "bundle_verifier_keys": []
+}

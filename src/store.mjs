@@ -1,7 +1,7 @@
+import { withWitnesses, witnessEndpoint } from './witness.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  buildTrustProfile,
   parseLifecycleEntry,
   parseTrustProfile,
   replayStream,
@@ -22,9 +22,11 @@ import {
   verifyTilesAndComputeRoot,
 } from './merkle.mjs';
 import {
-  addCosignatureToCheckpoint,
+  cosignCheckpointBody,
   buildSignedCheckpoint,
   formatPolicyDocument,
+  parseSignedNote,
+  verifyLogSignature,
   parsePolicyDocument,
   verifyCheckpointWithPolicy,
 } from './note.mjs';
@@ -66,7 +68,7 @@ export function readLogMetadata(dir) {
   const checkpointText = fs.readFileSync(checkpointPath, 'utf8');
 
   const profile = parseTrustProfile(profileText);
-  const policy = parsePolicyDocument(policyText);
+  const policy = parsePolicyDocument(policyText, profile.origin);
   if (profile.tlog_policy !== policyText) {
     throw new Error('store: dnsid-policy does not match dnsid-trust-profile.tlog_policy');
   }
@@ -94,7 +96,9 @@ export function initLogDir({
   logSigner,
   witnessSigner = null,
   witnessLabel = 'self',
-  witnessUrl = null,
+  witnessUrls = [],
+  witnessKeys = [],
+  threshold = null,
   timestampSec = Math.floor(Date.now() / 1000),
   force = false,
 }) {
@@ -102,7 +106,7 @@ export function initLogDir({
   if (logSigner.name !== origin) {
     throw new Error(`store: log signer name ${JSON.stringify(logSigner.name)} does not match origin ${JSON.stringify(origin)}`);
   }
-  if (scope === 'public' && !witnessSigner) {
+  if (scope === 'public' && !witnessSigner && !witnessKeys.length) {
     throw new Error('store: public scope requires a distinct witness signer (--witness-key)');
   }
   if (witnessSigner && witnessSigner.rawPub.equals(logSigner.rawPub)) {
@@ -113,17 +117,19 @@ export function initLogDir({
     throw new Error(`store: ${dir} already initialized (checkpoint exists); pass --force only for a brand new log`);
   }
 
-  const witnesses = witnessSigner
-    ? [{ label: witnessLabel, vkey: witnessSigner.cosigVKey, url: witnessUrl }]
-    : [];
-  const policyText = formatPolicyDocument(logSigner.logVKey, witnesses);
-  const profile = buildTrustProfile({
-    scope,
-    logPrefix,
-    policyDocument: policyText,
-    bundleVerifierKeys: [],
-  });
-  const checkpointText = buildSignedCheckpoint({
+  if (witnessKeys.length !== witnessUrls.length) throw new Error('init: supply one --witness-vkey per --witness-url');
+  witnessUrls.forEach(witnessEndpoint);
+  const witnesses = witnessKeys.map((vkey, i) => ({ label: 'remote' + i, vkey, url: witnessUrls[i] }));
+  if (witnessSigner) witnesses.unshift({ label: witnessLabel, vkey: witnessSigner.cosigVKey });
+  if (threshold !== null && (!Number.isInteger(threshold) || threshold < 1 || threshold > witnesses.length)) {
+    throw new Error('init: invalid witness threshold');
+  }
+  if (/\s|#/.test(witnessLabel)) throw new Error('invalid witness label');
+  const policyText = formatPolicyDocument(logSigner.logVKey, witnesses, null, threshold);
+  const policy = parsePolicyDocument(policyText, origin);
+  const profile = { version: 1, scope, log_prefix: logPrefix, tlog_policy: policyText, bundle_verifier_keys: [] };
+  parseTrustProfile(JSON.stringify(profile));
+  const checkpoint = buildSignedCheckpoint({
     origin,
     size: 0,
     rootHash: EMPTY_ROOT_HASH,
@@ -132,20 +138,22 @@ export function initLogDir({
     timestampSec,
   });
 
-  fs.mkdirSync(dir, { recursive: true });
-  writeFileAtomic(path.join(dir, 'dnsid-policy'), policyText);
-  writeFileAtomic(path.join(dir, 'dnsid-trust-profile'), JSON.stringify(profile, null, 2) + '\n');
-  writeFileAtomic(checkpointPath, checkpointText);
+  return withWitnesses({ urls: witnessUrls, checkpoint, leaves: [], oldSize: 0, policy, origin, scope, timestampSec }, checkpointText => {
+    fs.mkdirSync(dir, { recursive: true });
+    writeFileAtomic(path.join(dir, 'dnsid-policy'), policyText);
+    writeFileAtomic(path.join(dir, 'dnsid-trust-profile'), JSON.stringify(profile, null, 2) + '\n');
+    writeFileAtomic(checkpointPath, checkpointText);
 
-  return {
-    dir,
-    origin,
-    scope,
-    logPrefix,
-    policyText,
-    profile,
-    checkpointText,
-  };
+    return {
+      dir,
+      origin,
+      scope,
+      logPrefix,
+      policyText,
+      profile,
+      checkpointText,
+    };
+  });
 }
 
 /**
@@ -190,12 +198,13 @@ export function readAllEntriesVerified(dir, treeSize) {
  * Updates entry bundle, all affected Merkle tile levels, cleans up superseded partial tiles,
  * and writes a new signed+cosigned checkpoint.
  */
-export function appendEntryToDir({
+export async function appendEntryToDir({
   dir,
   entryBytes,
   logSigner,
   witnessSigner = null,
   timestampSec = Math.floor(Date.now() / 1000),
+  witnessUrls = [],
   keepPartials = false,
   allowRaw = false,
 }) {
@@ -205,10 +214,13 @@ export function appendEntryToDir({
     scope: meta.scope,
     nowSec: timestampSec + 60,
   });
-  if (!verifiedCp.logVerifier.rawPub.equals(logSigner.rawPub)) {
+  if (!meta.policy.logKeys.some(v => logSigner.rawPub.equals(v.keyBytes) && v.name === logSigner.name)) {
     throw new Error('store: provided log signing key does not match dnsid-policy log key');
   }
-  if (meta.policy.witnessQuorum > 0 && !witnessSigner) {
+  if (witnessSigner && !meta.policy.witnessKeys.some(v => witnessSigner.rawPub.equals(v.keyBytes) && v.name === witnessSigner.name)) {
+    throw new Error('append: witness key not in policy');
+  }
+  if (meta.policy.quorum > 0 && !witnessSigner && !witnessUrls.length) {
     throw new Error('store: policy requires witness cosignature (--witness-key)');
   }
 
@@ -221,13 +233,13 @@ export function appendEntryToDir({
 
   let validation = null;
   if (!allowRaw) {
-    const parsed = parseLifecycleEntry(buf, { requireAllSigs: true });
+    const parsed = await parseLifecycleEntry(buf, oldSize);
     if (parsed.ref.origin !== meta.origin || parsed.ref.logPrefix !== meta.logPrefix || parsed.ref.scope !== meta.scope) {
       throw new Error(
         `store: entry lr (${parsed.ref.lr}) does not match log (${meta.scope}:${meta.logPrefix})`
       );
     }
-    validation = validateCandidateAppend(entries, buf);
+    validation = await validateCandidateAppend(entries, parsed, timestampSec);
   }
 
   const newIndex = oldSize;
@@ -235,52 +247,11 @@ export function appendEntryToDir({
   const newEntries = [...entries, buf];
   const newLeafHashes = [...leafHashes, leafHash(buf)];
 
-  // 1. Write updated entry bundle for the rightmost level-0 tile
   const bundleIndex = Math.floor(newIndex / TILE_WIDTH);
   const newBundleWidth = newSize - bundleIndex * TILE_WIDTH;
-  const bundleSlice = newEntries.slice(bundleIndex * TILE_WIDTH, bundleIndex * TILE_WIDTH + newBundleWidth);
-  const newBundleRel = entryBundleRelativePath(bundleIndex, newBundleWidth);
-  writeFileAtomic(path.join(dir, newBundleRel), encodeEntryBundle(bundleSlice));
-
-  if (!keepPartials && newBundleWidth > 1) {
-    const prevBundleRel = entryBundleRelativePath(bundleIndex, newBundleWidth - 1);
-    const prevBundleFull = path.join(dir, prevBundleRel);
-    if (fs.existsSync(prevBundleFull)) {
-      fs.unlinkSync(prevBundleFull);
-      removeEmptyParent(path.dirname(prevBundleFull), dir);
-    }
-  }
-
-  // 2. Recompute and write affected hash tiles at every level
-  const levels = computeTileLevels(newLeafHashes);
-  const writtenTiles = [newBundleRel];
-  for (let level = 0; level < levels.length; level++) {
-    const hashes = levels[level];
-    const oldAvailable = Math.floor(oldSize / (TILE_WIDTH ** level));
-    const newAvailable = hashes.length;
-    if (newAvailable === oldAvailable) continue;
-
-    // The newly written hash sits at position newAvailable - 1
-    const tileIdx = Math.floor((newAvailable - 1) / TILE_WIDTH);
-    const width = newAvailable - tileIdx * TILE_WIDTH;
-    const tileHashes = hashes.slice(tileIdx * TILE_WIDTH, tileIdx * TILE_WIDTH + width);
-    const rel = tileRelativePath(level, tileIdx, width);
-    writeFileAtomic(path.join(dir, rel), Buffer.concat(tileHashes));
-    writtenTiles.push(rel);
-
-    if (!keepPartials && width > 1) {
-      const prevRel = tileRelativePath(level, tileIdx, width - 1);
-      const prevFull = path.join(dir, prevRel);
-      if (fs.existsSync(prevFull)) {
-        fs.unlinkSync(prevFull);
-        removeEmptyParent(path.dirname(prevFull), dir);
-      }
-    }
-  }
-
-  // 3. Sign and cosign new checkpoint
+  const bundle = encodeEntryBundle(newEntries.slice(bundleIndex * TILE_WIDTH));
   const newRoot = merkleRoot(newLeafHashes);
-  const checkpointText = buildSignedCheckpoint({
+  const checkpoint = buildSignedCheckpoint({
     origin: meta.origin,
     size: newSize,
     rootHash: newRoot,
@@ -288,39 +259,83 @@ export function appendEntryToDir({
     witnessSigner,
     timestampSec,
   });
-  writeFileAtomic(path.join(dir, 'checkpoint'), checkpointText);
+  return withWitnesses({ ...meta, urls: witnessUrls, checkpoint, leaves: newLeafHashes, oldSize, timestampSec }, checkpointText => {
+    // Write updated entry bundle for the rightmost level-0 tile
+    const newBundleRel = entryBundleRelativePath(bundleIndex, newBundleWidth);
+    writeFileAtomic(path.join(dir, newBundleRel), bundle);
+    const superseded = [];
+    if (newBundleWidth > 1) superseded.push(entryBundleRelativePath(bundleIndex, newBundleWidth - 1));
 
-  return {
-    index: newIndex,
-    size: newSize,
-    rootHash: newRoot,
-    checkpointText,
-    writtenTiles,
-    validation,
-  };
+    // Recompute and write affected hash tiles at every level
+    const levels = computeTileLevels(newLeafHashes);
+    const writtenTiles = [newBundleRel];
+    for (let level = 0; level < levels.length; level++) {
+      const hashes = levels[level];
+      const oldAvailable = Math.floor(oldSize / (TILE_WIDTH ** level));
+      const newAvailable = hashes.length;
+      if (newAvailable === oldAvailable) continue;
+
+      // The newly written hash sits at position newAvailable - 1
+      const tileIdx = Math.floor((newAvailable - 1) / TILE_WIDTH);
+      const width = newAvailable - tileIdx * TILE_WIDTH;
+      const tileHashes = hashes.slice(tileIdx * TILE_WIDTH, tileIdx * TILE_WIDTH + width);
+      const rel = tileRelativePath(level, tileIdx, width);
+      writeFileAtomic(path.join(dir, rel), Buffer.concat(tileHashes));
+      writtenTiles.push(rel);
+
+      if (width > 1) superseded.push(tileRelativePath(level, tileIdx, width - 1));
+    }
+
+    // Keep the old tree readable until its replacement is on disk.
+    writeFileAtomic(path.join(dir, 'checkpoint'), checkpointText);
+    if (!keepPartials) {
+      for (const rel of superseded) {
+        const file = path.join(dir, rel);
+        fs.rmSync(file, { force: true });
+        removeEmptyParent(path.dirname(file), dir);
+      }
+    }
+
+    return {
+      index: newIndex,
+      size: newSize,
+      rootHash: newRoot,
+      checkpointText,
+      writtenTiles,
+      validation,
+    };
+  });
 }
 
 /**
  * Refresh witness cosignature timestamp on the existing checkpoint without altering the tree.
  */
-export function cosignCheckpointInDir({
+export async function cosignCheckpointInDir({
   dir,
   witnessSigner,
+  witnessUrls = [],
   timestampSec = Math.floor(Date.now() / 1000),
 }) {
   const meta = readLogMetadata(dir);
-  const logVerifier = meta.policy.logVerifiers.find((v) => v.name === meta.origin);
+  const logVerifier = meta.policy.logKeys.find((v) => v.name === meta.origin);
   if (!logVerifier) {
     throw new Error(`store: no log verifier in policy for ${meta.origin}`);
   }
-  const updated = addCosignatureToCheckpoint(meta.checkpointText, meta.origin, logVerifier, witnessSigner, timestampSec);
-  // Ensure the updated checkpoint satisfies the log's policy
-  const verified = verifyCheckpointWithPolicy(updated, meta.origin, meta.policy, {
-    scope: meta.scope,
-    nowSec: timestampSec,
+  const { body, signatures } = parseSignedNote(meta.checkpointText);
+  const logSig = signatures.find(sig => verifyLogSignature(body, sig, logVerifier));
+  if (!logSig) throw new Error('invalid checkpoint log signature');
+  const verified = await verifyLogDir(dir, { nowSec: timestampSec });
+  if (witnessSigner && !meta.policy.witnessKeys.some(v => witnessSigner.rawPub.equals(v.keyBytes) && v.name === witnessSigner.name)) {
+    throw new Error('cosign: witness key not in policy');
+  }
+  let checkpoint = body + '\n' + logSig.raw + '\n';
+  if (witnessSigner) checkpoint += cosignCheckpointBody(body, witnessSigner, timestampSec) + '\n';
+  return withWitnesses({
+    ...meta, urls: witnessUrls, checkpoint, leaves: verified.entries.map(leafHash), oldSize: verified.treeSize, timestampSec,
+  }, (checkpointText, verified) => {
+    writeFileAtomic(path.join(dir, 'checkpoint'), checkpointText);
+    return { checkpointText, verified };
   });
-  writeFileAtomic(path.join(dir, 'checkpoint'), updated);
-  return { checkpointText: updated, verified };
 }
 
 /**
@@ -331,7 +346,7 @@ export function cosignCheckpointInDir({
  *  - every entry bundle matching level-0 hash tiles
  *  - every DNSid lifecycle stream replayed and cryptographically verified
  */
-export function verifyLogDir(dir, opts = {}) {
+export async function verifyLogDir(dir, opts = {}) {
   const { nowSec = Math.floor(Date.now() / 1000), maxAgeSec = 0, clockSkewSec = 0, filterFqdn = null, filterLr = null } = opts;
   const meta = readLogMetadata(dir);
   const verifiedCp = verifyCheckpointWithPolicy(meta.checkpointText, meta.origin, meta.policy, {
@@ -367,7 +382,7 @@ export function verifyLogDir(dir, opts = {}) {
   for (let i = 0; i < entries.length; i++) {
     let parsed;
     try {
-      parsed = parseLifecycleEntry(entries[i], { requireAllSigs: true });
+      parsed = await parseLifecycleEntry(entries[i], i);
     } catch (err) {
       nonLifecycleIndexes.push({ index: i, error: err.message });
       continue;
@@ -376,12 +391,12 @@ export function verifyLogDir(dir, opts = {}) {
     if (filterLr && lr !== filterLr) continue;
     if (filterFqdn && parsed.payload.fqdn !== filterFqdn.toLowerCase().replace(/\.+$/, '')) continue;
     if (!byStream.has(lr)) byStream.set(lr, { ref: parsed.ref, items: [] });
-    byStream.get(lr).items.push({ index: i, entry: entries[i] });
+    byStream.get(lr).items.push(parsed);
   }
 
   const streams = [];
   for (const [, group] of byStream) {
-    const replayed = replayStream(group.items, group.ref);
+    const replayed = await replayStream(group.items, verifiedCp.witnessTimeSec ?? nowSec);
     if (replayed) streams.push(replayed);
   }
 

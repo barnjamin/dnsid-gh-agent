@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createC2spTlogVerificationRegistry } from '@dnsid-ai/log-c2sp-tlog';
+import { createNodeIdentityVerifier } from '@dnsid-ai/sdk/node';
 import path from 'node:path';
 import {
   generateStreamID,
   normalizeFQDN,
-  parseLifecycleEntry,
   parseReference,
   prepareEvent,
   signPreparedEvent,
@@ -14,7 +15,6 @@ import {
   NOTE_ALG_ED25519,
   base64UrlDecode,
   formatNoteVerifierKey,
-  jwkThumbprint,
   loadEd25519NoteSigner,
   loadPrivateKey,
   loadPublicJWKFile,
@@ -34,7 +34,7 @@ function defaultDomain(cwd = process.cwd()) {
     const val = fs.readFileSync(cname, 'utf8').trim();
     if (val) return val;
   }
-  return 'pages.dnsid-gh.com';
+  return 'agent.dnsid-gh.com';
 }
 
 function parseFlags(args) {
@@ -46,7 +46,12 @@ function parseFlags(args) {
       positionals.push(...args.slice(i + 1));
       break;
     }
-    if (arg.startsWith('--')) {
+    if (/^--witness-(url|vkey)(=|$)/.test(arg)) {
+      const [key] = arg.slice(2).split('=');
+      const value = arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : args[++i];
+      if (!value || value.startsWith('--') || /\s/.test(value)) throw new Error('invalid --' + key);
+      (flags[key] ??= []).push(value);
+    } else if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
       if (eq >= 0) {
         flags[arg.slice(2, eq)] = arg.slice(eq + 1);
@@ -77,9 +82,6 @@ function readInputBytes(fileFlag) {
 function writeOutput(outFlag, bytes) {
   if (!outFlag || outFlag === '-') {
     process.stdout.write(bytes);
-    if (!bytes.toString('utf8').endsWith('\n')) {
-      process.stdout.write('\n');
-    }
     return;
   }
   fs.mkdirSync(path.dirname(path.resolve(outFlag)), { recursive: true });
@@ -87,8 +89,13 @@ function writeOutput(outFlag, bytes) {
 }
 
 function isInsideDir(targetPath, dirPath) {
-  const rel = path.relative(path.resolve(dirPath), path.resolve(targetPath));
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  // Resolve symlinks even when the output directory does not exist yet.
+  function resolveExisting(p) {
+    if (fs.existsSync(p)) return fs.realpathSync(p);
+    return path.join(resolveExisting(path.dirname(p)), path.basename(p));
+  }
+  const rel = path.relative(resolveExisting(path.resolve(dirPath)), resolveExisting(path.resolve(targetPath)));
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
 }
 
 function gitCommitDir(dir, message, cwd = process.cwd()) {
@@ -97,7 +104,7 @@ function gitCommitDir(dir, message, cwd = process.cwd()) {
   if (!status) {
     return false;
   }
-  execFileSync('git', ['commit', '-m', message], { cwd, stdio: 'inherit' });
+  execFileSync('git', ['commit', '-m', message, '--', dir], { cwd, stdio: 'inherit' });
   return true;
 }
 
@@ -155,7 +162,7 @@ function cmdKeygen(flags, cwd) {
   }
 }
 
-function cmdInit(flags, cwd) {
+async function cmdInit(flags, cwd) {
   const domain = flags.domain || defaultDomain(cwd);
   const scope = flags.scope || 'public';
   const logPrefix = flags.prefix || `https://${domain}/tlog`;
@@ -196,14 +203,16 @@ function cmdInit(flags, cwd) {
   }
 
   const ts = flags.ts !== undefined ? Number(flags.ts) : Math.floor(Date.now() / 1000);
-  const result = initLogDir({
+  const result = await initLogDir({
     dir,
     logPrefix,
     scope,
     logSigner,
     witnessSigner,
     witnessLabel: flags['witness-label'] || 'self',
-    witnessUrl: flags['witness-url'] || null,
+    witnessUrls: flags['witness-url'],
+    witnessKeys: flags['witness-vkey'],
+    threshold: flags.threshold === undefined ? null : Number(flags.threshold),
     timestampSec: ts,
     force: Boolean(flags.force),
   });
@@ -220,7 +229,7 @@ function cmdInit(flags, cwd) {
   }
 }
 
-function cmdPrepare(positionals, flags, cwd) {
+async function cmdPrepare(positionals, flags, cwd) {
   const kindArg = (positionals[0] || '').toLowerCase();
   const typeMap = {
     issuance: 'ISSUANCE',
@@ -243,7 +252,7 @@ function cmdPrepare(positionals, flags, cwd) {
   let existingStreams = [];
 
   if (fs.existsSync(path.join(dir, 'checkpoint'))) {
-    const verified = verifyLogDir(dir, { nowSec: Math.floor(Date.now() / 1000) + 3600 });
+    const verified = await verifyLogDir(dir, { nowSec: Math.floor(Date.now() / 1000) + 3600 });
     scope = scope || verified.scope;
     logPrefix = logPrefix || verified.logPrefix;
     existingStreams = verified.streams;
@@ -334,7 +343,11 @@ function cmdPrepare(positionals, flags, cwd) {
     opts.prevRef = flags['prev-ref'];
   }
 
-  let prepared = prepareEvent(opts);
+  const prepared = prepareEvent(opts);
+  const context = {
+    lr: prepared.reference.lr, expectedFqdn: domain, expectedGovernanceId: opts.gi,
+    entityKey: opts.ek, operationalKey: opts.ku, previousOperationalKey: currentStream?.operationalKey,
+  };
   let bytes = prepared.signedBytes;
 
   const inlineSigs = [
@@ -346,7 +359,8 @@ function cmdPrepare(positionals, flags, cwd) {
   for (const [role, keySrc, kid] of inlineSigs) {
     if (!keySrc || !prepared.requiredRoles.includes(role)) continue;
     const loaded = loadPrivateKey(keySrc, { kid });
-    const signed = signPreparedEvent(bytes, role, loaded);
+    if (role === 'prev_op') context.previousOperationalKey = loaded.publicJwk;
+    const signed = await signPreparedEvent(bytes, role, loaded, context);
     bytes = signed.bytes;
   }
 
@@ -358,7 +372,7 @@ function cmdPrepare(positionals, flags, cwd) {
   }
 }
 
-function cmdSign(flags) {
+async function cmdSign(flags, cwd) {
   const role = flags.role;
   const keySrc = flags.key;
   if (!role || !keySrc) {
@@ -366,7 +380,15 @@ function cmdSign(flags) {
   }
   const input = readInputBytes(flags.in);
   const loaded = loadPrivateKey(keySrc, { kid: flags.kid || null });
-  const signed = signPreparedEvent(input, role, loaded);
+  const jwks = flags.ku || flags.jwks || path.join(cwd, 'docs', '.well-known', 'jwks.json');
+  const signed = await signPreparedEvent(input, role, loaded, {
+    lr: flags.lr,
+    expectedFqdn: normalizeFQDN(flags.fqdn || flags.domain || defaultDomain(cwd)),
+    expectedGovernanceId: flags.gi || flags['governance-id'],
+    entityKey: flags.ek ? loadPublicJWKFile(flags.ek, flags['entity-kid']) : undefined,
+    operationalKey: role === 'ae' && fs.existsSync(jwks) ? loadPublicJWKFile(jwks, flags['op-kid']) : undefined,
+    previousOperationalKey: flags['prev-ku'] ? loadPublicJWKFile(flags['prev-ku'], flags['prev-op-kid']) : undefined,
+  });
   const outPath = flags.out || (flags.in && flags.in !== '-' ? flags.in : '-');
   writeOutput(outPath, signed.bytes);
   if (outPath !== '-') {
@@ -379,7 +401,7 @@ function cmdSign(flags) {
   }
 }
 
-function cmdAppend(flags, cwd) {
+async function cmdAppend(flags, cwd) {
   const dir = flags.dir || path.join(cwd, 'docs', 'tlog');
   const meta = readLogMetadata(dir);
   const logKeySource = resolveLogKeySource(flags);
@@ -399,7 +421,8 @@ function cmdAppend(flags, cwd) {
 
   const entryBytes = readInputBytes(flags.in);
   const ts = flags.ts !== undefined ? Number(flags.ts) : Math.floor(Date.now() / 1000);
-  const result = appendEntryToDir({
+  const result = await appendEntryToDir({
+    witnessUrls: flags['witness-url'],
     dir,
     entryBytes,
     logSigner,
@@ -423,29 +446,29 @@ function cmdAppend(flags, cwd) {
   }
 }
 
-function cmdCosign(flags, cwd) {
+async function cmdCosign(flags, cwd) {
   const dir = flags.dir || path.join(cwd, 'docs', 'tlog');
   const meta = readLogMetadata(dir);
   const witnessKeySource = resolveWitnessKeySource(flags);
-  if (!witnessKeySource) {
+  if (!witnessKeySource && !flags['witness-url']) {
     throw new Error('cosign: --witness-key <witness-key-file> (or TLOG_WITNESS_KEY) is required');
   }
   const witnessName = flags['witness-name'] || `witness.${meta.origin}`;
-  const witnessSigner = loadEd25519NoteSigner(witnessKeySource, witnessName);
+  const witnessSigner = witnessKeySource ? loadEd25519NoteSigner(witnessKeySource, witnessName) : null;
   const ts = flags.ts !== undefined ? Number(flags.ts) : Math.floor(Date.now() / 1000);
-  const res = cosignCheckpointInDir({ dir, witnessSigner, timestampSec: ts });
-  console.log(`cosigned checkpoint for ${meta.origin} (size ${res.verified.checkpoint.size}, time ${ts})`);
+  const res = await cosignCheckpointInDir({ witnessUrls: flags['witness-url'], dir, witnessSigner, timestampSec: ts });
+  console.log(`cosigned checkpoint for ${meta.origin} (size ${res.verified.checkpoint.size}, time ${res.verified.witnessTimeSec})`);
   if (flags.commit) {
     gitCommitDir(dir, flags.message || `Refresh witness cosignature for ${meta.origin}`, cwd);
   }
 }
 
-function cmdVerify(flags, cwd) {
+async function cmdVerify(flags, cwd) {
   const dir = flags.dir || path.join(cwd, 'docs', 'tlog');
   const maxAgeSec = flags['max-age'] !== undefined ? Number(flags['max-age']) : 0;
   const clockSkewSec = flags['clock-skew'] !== undefined ? Number(flags['clock-skew']) : 0;
   const nowSec = flags.now !== undefined ? Number(flags.now) : Math.floor(Date.now() / 1000);
-  const res = verifyLogDir(dir, {
+  const res = await verifyLogDir(dir, {
     nowSec,
     maxAgeSec,
     clockSkewSec,
@@ -456,6 +479,21 @@ function cmdVerify(flags, cwd) {
     throw new Error(
       `verify: found ${res.nonLifecycleIndexes.length} non-DNSid entry(ies) (first at index ${res.nonLifecycleIndexes[0].index}: ${res.nonLifecycleIndexes[0].error})`
     );
+  }
+  if (flags.published) {
+    const active = res.streams.filter(s => !s.terminal);
+    if (!active.length) throw new Error('verify: no active local stream to check against DNS');
+    const checkpointMaxAge = (maxAgeSec || 1800) * 1000;
+    for (const trust of [{ policyUrl: res.logPrefix + '/dnsid-policy' }, { discovery: true, maxBundleLifetimeMs: checkpointMaxAge }]) {
+      const logRegistry = await createC2spTlogVerificationRegistry({ ...trust, checkpointMaxAge });
+      const verifier = await createNodeIdentityVerifier({}, { logRegistry });
+      for (const { fqdn, lr } of active) {
+        const identity = await verifier.verifyDomain(fqdn);
+        if (identity.record.lr !== lr) throw new Error(`DNS does not name the local stream ${lr}`);
+        await identity.verifyNonRevocation();
+        console.log(`SDK verified ${fqdn} (discovery=${!!trust.discovery})`);
+      }
+    }
   }
   console.log(`OK ${res.origin} (scope=${res.scope}, size=${res.treeSize}, root=${res.rootHashB64})`);
   if (res.witnessTimeSec !== null) {
@@ -469,9 +507,9 @@ function cmdVerify(flags, cwd) {
   }
 }
 
-function cmdInspect(flags, cwd) {
+async function cmdInspect(flags, cwd) {
   const dir = flags.dir || path.join(cwd, 'docs', 'tlog');
-  const res = verifyLogDir(dir, {
+  const res = await verifyLogDir(dir, {
     nowSec: Math.floor(Date.now() / 1000) + 3600,
     filterFqdn: flags.fqdn || null,
     filterLr: flags.lr || null,
@@ -540,7 +578,11 @@ Commands:
   append    Validate and append a signed event to docs/tlog/ (updates tiles + checkpoint)
   cosign    Refresh witness cosignature timestamp on docs/tlog/checkpoint
   verify    Offline-verify policy, trust profile, checkpoint, tiles, bundles, and lifecycle chains
+            --published also verifies active identities via DNS and HTTPS using dnsid-ts
   inspect   Display current checkpoint and verified lifecycle streams
+
+  Remote witnesses: repeat --witness-url PREFIX on init, append and cosign.
+  On init, supply matching --witness-vkey KEY flags and optional --threshold N.
 
 Environment variables:
   DNSID_OP_KEY       Default path to the DNSid operational Ed25519 private key (JWK/JWKS/PEM/note)
@@ -549,13 +591,26 @@ Environment variables:
 `;
 }
 
-export function runCLI(argv = process.argv.slice(2), cwd = process.cwd()) {
+export async function runCLI(argv = process.argv.slice(2), cwd = process.cwd()) {
   const [cmd, ...rest] = argv;
   if (!cmd || cmd === '-h' || cmd === '--help' || cmd === 'help') {
     process.stdout.write(usage());
     return;
   }
   const { flags, positionals } = parseFlags(rest);
+  if (['init', 'append', 'cosign'].includes(cmd)) {
+    const dir = path.resolve(flags.dir || path.join(cwd, 'docs', 'tlog'));
+    fs.mkdirSync(dir, { recursive: true });
+    const lock = path.join(dir, '.writer-lock');
+    fs.mkdirSync(lock);
+    try {
+      const write = { init: cmdInit, append: cmdAppend, cosign: cmdCosign }[cmd];
+      await write(flags, cwd);
+      return;
+    } finally {
+      fs.rmdirSync(lock);
+    }
+  }
   switch (cmd) {
     case 'vkey':
       cmdVKey(flags, cwd);
@@ -563,27 +618,14 @@ export function runCLI(argv = process.argv.slice(2), cwd = process.cwd()) {
     case 'keygen':
       cmdKeygen(flags, cwd);
       break;
-    case 'init':
-      cmdInit(flags, cwd);
-      break;
     case 'prepare':
-      cmdPrepare(positionals, flags, cwd);
-      break;
+      return cmdPrepare(positionals, flags, cwd);
     case 'sign':
-      cmdSign(flags);
-      break;
-    case 'append':
-      cmdAppend(flags, cwd);
-      break;
-    case 'cosign':
-      cmdCosign(flags, cwd);
-      break;
+      return cmdSign(flags, cwd);
     case 'verify':
-      cmdVerify(flags, cwd);
-      break;
+      return cmdVerify(flags, cwd);
     case 'inspect':
-      cmdInspect(flags, cwd);
-      break;
+      return cmdInspect(flags, cwd);
     default:
       throw new Error(`unknown command ${JSON.stringify(cmd)}\n\n${usage()}`);
   }

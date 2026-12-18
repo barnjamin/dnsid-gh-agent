@@ -33,7 +33,7 @@ function makePrivateJwk(type = 'ed25519', kid = undefined) {
   return loadPrivateKey(JSON.stringify(jwk));
 }
 
-test('full DNSid lifecycle: ISSUANCE -> DELEGATION -> KEY_ROTATION (ES256) -> RETIREMENT', () => {
+test('full DNSid lifecycle: ISSUANCE -> DELEGATION -> KEY_ROTATION (ES256) -> RETIREMENT', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dnsid-tlog-life-'));
   try {
     const origin = 'pages.dnsid-gh.com/tlog';
@@ -83,6 +83,10 @@ test('full DNSid lifecycle: ISSUANCE -> DELEGATION -> KEY_ROTATION (ES256) -> RE
     const ref = { scope: 'public', logPrefix, streamId };
 
     // 1. ISSUANCE (bilateral: ae + op)
+    const issuance = {
+      expectedFqdn: 'pages.dnsid-gh.com', expectedGovernanceId: 'dnsid-gh.com',
+      entityKey: entityKey.publicJwk, operationalKey: opKey1.publicJwk,
+    };
     const issPrep = prepareEvent({
       type: 'ISSUANCE',
       ref,
@@ -92,12 +96,12 @@ test('full DNSid lifecycle: ISSUANCE -> DELEGATION -> KEY_ROTATION (ES256) -> RE
       ek: entityKey.publicJwk,
       ku: opKey1.publicJwk,
     });
-    const issHalf = signPreparedEvent(issPrep.signedBytes, 'ae', entityKey);
+    const issHalf = await signPreparedEvent(issPrep.signedBytes, 'ae', entityKey, issuance);
     assert.deepEqual(issHalf.missingRoles, ['op']);
-    const issFull = signPreparedEvent(issHalf.bytes, 'op', opKey1);
+    const issFull = await signPreparedEvent(issHalf.bytes, 'op', opKey1, issuance);
     assert.deepEqual(issFull.missingRoles, []);
 
-    const r0 = appendEntryToDir({
+    const r0 = await appendEntryToDir({
       dir: tmp,
       entryBytes: issFull.bytes,
       logSigner,
@@ -108,7 +112,7 @@ test('full DNSid lifecycle: ISSUANCE -> DELEGATION -> KEY_ROTATION (ES256) -> RE
     assert.equal(r0.validation.head.status, 'ACTIVE');
 
     // Duplicate logical ISSUANCE rejected
-    assert.throws(
+    await assert.rejects(
       () =>
         appendEntryToDir({
           dir: tmp,
@@ -136,8 +140,8 @@ test('full DNSid lifecycle: ISSUANCE -> DELEGATION -> KEY_ROTATION (ES256) -> RE
       scope: 'read:profile',
       expiry: 1790000000,
     });
-    const delFull = signPreparedEvent(delPrep.signedBytes, 'ae', entityKey);
-    const r1 = appendEntryToDir({
+    const delFull = await signPreparedEvent(delPrep.signedBytes, 'ae', entityKey);
+    const r1 = await appendEntryToDir({
       dir: tmp,
       entryBytes: delFull.bytes,
       logSigner,
@@ -161,9 +165,9 @@ test('full DNSid lifecycle: ISSUANCE -> DELEGATION -> KEY_ROTATION (ES256) -> RE
       prevThumb: head1.operationalThumb,
       newKu: opKey2.publicJwk,
     });
-    const rotHalf = signPreparedEvent(rotPrep.signedBytes, 'prev_op', opKey1);
-    const rotFull = signPreparedEvent(rotHalf.bytes, 'new_op', opKey2);
-    const r2 = appendEntryToDir({
+    const rotHalf = await signPreparedEvent(rotPrep.signedBytes, 'prev_op', opKey1);
+    const rotFull = await signPreparedEvent(rotHalf.bytes, 'new_op', opKey2, { previousOperationalKey: opKey1.publicJwk });
+    const r2 = await appendEntryToDir({
       dir: tmp,
       entryBytes: rotFull.bytes,
       logSigner,
@@ -175,7 +179,7 @@ test('full DNSid lifecycle: ISSUANCE -> DELEGATION -> KEY_ROTATION (ES256) -> RE
 
     // Timestamp regression rejected
     const head2 = r2.validation.head;
-    const badTs = signPreparedEvent(
+    const badTs = await signPreparedEvent(
       prepareEvent({
         type: 'RETIREMENT',
         ref,
@@ -190,7 +194,7 @@ test('full DNSid lifecycle: ISSUANCE -> DELEGATION -> KEY_ROTATION (ES256) -> RE
       'ae',
       entityKey
     );
-    assert.throws(
+    await assert.rejects(
       () =>
         appendEntryToDir({
           dir: tmp,
@@ -203,7 +207,7 @@ test('full DNSid lifecycle: ISSUANCE -> DELEGATION -> KEY_ROTATION (ES256) -> RE
     );
 
     // 4. RETIREMENT (terminal)
-    const retFull = signPreparedEvent(
+    const retFull = await signPreparedEvent(
       prepareEvent({
         type: 'RETIREMENT',
         ref,
@@ -218,7 +222,7 @@ test('full DNSid lifecycle: ISSUANCE -> DELEGATION -> KEY_ROTATION (ES256) -> RE
       'ae',
       entityKey
     );
-    const r3 = appendEntryToDir({
+    const r3 = await appendEntryToDir({
       dir: tmp,
       entryBytes: retFull.bytes,
       logSigner,
@@ -230,7 +234,7 @@ test('full DNSid lifecycle: ISSUANCE -> DELEGATION -> KEY_ROTATION (ES256) -> RE
 
     // Event after terminal state rejected
     const head3 = r3.validation.head;
-    const postTerminal = signPreparedEvent(
+    const postTerminal = await signPreparedEvent(
       prepareEvent({
         type: 'REVOCATION',
         ref,
@@ -246,7 +250,7 @@ test('full DNSid lifecycle: ISSUANCE -> DELEGATION -> KEY_ROTATION (ES256) -> RE
       'ae',
       entityKey
     );
-    assert.throws(
+    await assert.rejects(
       () =>
         appendEntryToDir({
           dir: tmp,
@@ -255,16 +259,16 @@ test('full DNSid lifecycle: ISSUANCE -> DELEGATION -> KEY_ROTATION (ES256) -> RE
           witnessSigner,
           timestampSec: 1780000055,
         }),
-      /terminal state/
+      /terminal/
     );
 
     // Verify freshness & cosign refresh
-    assert.throws(
+    await assert.rejects(
       () => verifyLogDir(tmp, { nowSec: 1780005000, maxAgeSec: 600 }),
       /stale checkpoint/
     );
-    cosignCheckpointInDir({ dir: tmp, witnessSigner, timestampSec: 1780004900 });
-    const verified = verifyLogDir(tmp, { nowSec: 1780005000, maxAgeSec: 600 });
+    await cosignCheckpointInDir({ dir: tmp, witnessSigner, timestampSec: 1780004900 });
+    const verified = await verifyLogDir(tmp, { nowSec: 1780005000, maxAgeSec: 600 });
     assert.equal(verified.treeSize, 4);
     assert.equal(verified.streams.length, 1);
     assert.equal(verified.streams[0].status, 'RETIRED');

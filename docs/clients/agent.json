@@ -1,7 +1,7 @@
 {
-  "client_id": "https://pages.dnsid-gh.com/clients/agent.json",
+  "client_id": "https://agent.dnsid-gh.com/clients/agent.json",
   "client_name": "DNSid GitHub Pages Agent",
   "grant_types": ["client_credentials"],
   "token_endpoint_auth_methods_supported": ["private_key_jwt"],
-  "jwks_uri": "https://pages.dnsid-gh.com/.well-known/jwks.json"
+  "jwks_uri": "https://agent.dnsid-gh.com/.well-known/jwks.json"
 }

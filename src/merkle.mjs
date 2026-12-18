@@ -1,18 +1,14 @@
-import crypto from 'node:crypto';
+import {
+  C2SP_ENTRIES_PER_BUNDLE, encodeEntryBundle as encode, parseEntryBundle, entryBundlePath, tilePath,
+  leafHash as hashLeaf, nodeHash as hashNode, merkleRootFromEntries, inclusionRoot,
+} from '@dnsid-ai/log-c2sp-tlog';
 
+export { verifyC2spConsistencyProof as verifyConsistencyProof } from '@dnsid-ai/log-c2sp-tlog';
 export const HASH_SIZE = 32;
-export const TILE_WIDTH = 256;
-export const MAX_ENTRY_SIZE = 65535;
-export const EMPTY_ROOT_HASH = crypto.createHash('sha256').update(Buffer.alloc(0)).digest();
-
-export function leafHash(entryBytes) {
-  const buf = Buffer.isBuffer(entryBytes) ? entryBytes : Buffer.from(entryBytes);
-  return crypto.createHash('sha256').update(Buffer.from([0x00])).update(buf).digest();
-}
-
-export function nodeHash(left, right) {
-  return crypto.createHash('sha256').update(Buffer.from([0x01])).update(left).update(right).digest();
-}
+export const TILE_WIDTH = C2SP_ENTRIES_PER_BUNDLE;
+export const EMPTY_ROOT_HASH = Buffer.from(merkleRootFromEntries([]));
+export const leafHash = bytes => Buffer.from(hashLeaf(typeof bytes === 'string' ? Buffer.from(bytes) : bytes));
+export const nodeHash = (left, right) => Buffer.from(hashNode(left, right));
 
 /**
  * RFC 6962 Section 2.1 Merkle Tree Hash over an array of 32-byte leaf/subtree hashes.
@@ -33,78 +29,24 @@ export function merkleRoot(hashes) {
  *   0 -> "000", 67 -> "067", 1000 -> "x001/000", 1234067 -> "x001/x234/067"
  */
 export function formatTileNumber(index) {
-  if (!Number.isSafeInteger(index) || index < 0) {
-    throw new Error(`merkle: invalid tile index ${index}`);
-  }
-  let digits = String(index);
-  const rem = digits.length % 3;
-  if (rem !== 0) {
-    digits = '0'.repeat(3 - rem) + digits;
-  }
-  const groups = [];
-  for (let i = 0; i < digits.length; i += 3) {
-    const group = digits.slice(i, i + 3);
-    groups.push(i + 3 < digits.length ? 'x' + group : group);
-  }
-  return groups.join('/');
+  return tilePath('', 0, index).slice('/tile/0/'.length);
 }
 
 export function tileRelativePath(level, index, width = TILE_WIDTH) {
-  if (width < 1 || width > TILE_WIDTH) {
-    throw new Error(`merkle: invalid tile width ${width}`);
-  }
-  const base = `tile/${level}/${formatTileNumber(index)}`;
-  return width < TILE_WIDTH ? `${base}.p/${width}` : base;
+  return tilePath('', level, index, width === TILE_WIDTH ? undefined : width).slice(1);
 }
 
 export function entryBundleRelativePath(index, width = TILE_WIDTH) {
-  if (width < 1 || width > TILE_WIDTH) {
-    throw new Error(`merkle: invalid entry bundle width ${width}`);
-  }
-  const base = `tile/entries/${formatTileNumber(index)}`;
-  return width < TILE_WIDTH ? `${base}.p/${width}` : base;
+  return entryBundlePath('', index, width === TILE_WIDTH ? undefined : width).slice(1);
 }
 
-/**
- * Encode entry bundle: sequence of big-endian uint16 length-prefixed entries.
- */
 export function encodeEntryBundle(entries) {
-  if (entries.length === 0 || entries.length > TILE_WIDTH) {
-    throw new Error(`merkle: entry bundle must have 1..${TILE_WIDTH} entries`);
-  }
-  const chunks = [];
-  for (const entry of entries) {
-    const buf = Buffer.isBuffer(entry) ? entry : Buffer.from(entry);
-    if (buf.length > MAX_ENTRY_SIZE) {
-      throw new Error(`merkle: entry size ${buf.length} exceeds ${MAX_ENTRY_SIZE}`);
-    }
-    const header = Buffer.alloc(2);
-    header.writeUInt16BE(buf.length, 0);
-    chunks.push(header, buf);
-  }
-  return Buffer.concat(chunks);
+  if (!entries.length || entries.length > TILE_WIDTH) throw new Error('invalid entry bundle width');
+  return Buffer.from(encode(entries));
 }
 
-/**
- * Decode entry bundle into an array of Buffers.
- */
 export function decodeEntryBundle(data) {
-  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
-  const entries = [];
-  let offset = 0;
-  while (offset < buf.length) {
-    if (offset + 2 > buf.length) {
-      throw new Error('merkle: truncated entry bundle length prefix');
-    }
-    const len = buf.readUInt16BE(offset);
-    offset += 2;
-    if (offset + len > buf.length) {
-      throw new Error('merkle: truncated entry bundle entry');
-    }
-    entries.push(Buffer.from(buf.subarray(offset, offset + len)));
-    offset += len;
-  }
-  return entries;
+  return parseEntryBundle(data).map(entry => Buffer.from(entry));
 }
 
 /**
@@ -227,6 +169,24 @@ export function verifyTilesAndComputeRoot(treeSize, readTile) {
   return root;
 }
 
+function validSizes(m, n) {
+  return Number.isSafeInteger(m) && Number.isSafeInteger(n) && m >= 0 && m <= n;
+}
+
+export function buildConsistencyProof(leaves, oldSize, newSize = leaves.length) {
+  if (!validSizes(oldSize, newSize) || newSize > leaves.length) throw new Error('invalid consistency proof sizes');
+  function subproof(start, m, n, known) {
+    if (m === n) return known ? [] : [merkleRoot(leaves.slice(start, start + n))];
+    let k = 1;
+    while (2 * k < n) k *= 2;
+    if (m <= k) {
+      return [...subproof(start, m, k, known), merkleRoot(leaves.slice(start + k, start + n))];
+    }
+    return [...subproof(start + k, m - k, n - k, false), merkleRoot(leaves.slice(start, start + k))];
+  }
+  return oldSize === 0 ? [] : subproof(0, oldSize, newSize, true);
+}
+
 /**
  * Build RFC 6962 inclusion proof for `index` in a tree with `leafHashes`.
  */
@@ -252,25 +212,9 @@ export function buildInclusionProof(leafHashes, index) {
  * Verify an RFC 6962 inclusion proof for `leaf` at `index` against `(treeSize, expectedRoot)`.
  */
 export function verifyInclusionProof(treeSize, expectedRoot, index, leaf, proofHashes) {
-  if (!Number.isSafeInteger(treeSize) || treeSize < 1 || index < 0 || index >= treeSize) {
+  try {
+    return expectedRoot.equals(inclusionRoot(leaf, index, treeSize, proofHashes));
+  } catch {
     return false;
   }
-  let fn = index;
-  let sn = treeSize - 1;
-  let r = Buffer.from(leaf);
-  for (const p of proofHashes) {
-    if (sn === 0) return false;
-    if ((fn & 1) === 1 || fn === sn) {
-      r = nodeHash(p, r);
-      while ((fn & 1) === 0 && fn !== 0) {
-        fn = Math.floor(fn / 2);
-        sn = Math.floor(sn / 2);
-      }
-    } else {
-      r = nodeHash(r, p);
-    }
-    fn = Math.floor(fn / 2);
-    sn = Math.floor(sn / 2);
-  }
-  return sn === 0 && r.equals(expectedRoot);
 }

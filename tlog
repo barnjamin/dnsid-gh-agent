@@ -2,7 +2,7 @@
 import { runCLI } from './src/cli.mjs';
 
 try {
-  runCLI(process.argv.slice(2), process.cwd());
+  await runCLI(process.argv.slice(2), process.cwd());
 } catch (err) {
   console.error(`error: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);

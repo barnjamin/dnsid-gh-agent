@@ -49,7 +49,7 @@ test('inclusion proofs verify across uneven and power-of-2 tree sizes', () => {
   }
 });
 
-test('multi-level tiles across 256-entry boundary and superseded partial cleanup', () => {
+test('multi-level tiles across 256-entry boundary and superseded partial cleanup', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dnsid-tlog-merkle-'));
   try {
     const origin = 'pages.dnsid-gh.com/tlog';
@@ -68,7 +68,7 @@ test('multi-level tiles across 256-entry boundary and superseded partial cleanup
     });
 
     for (let i = 0; i < 258; i++) {
-      appendEntryToDir({
+      await appendEntryToDir({
         dir: tmp,
         entryBytes: Buffer.from(`entry-${i}`),
         logSigner,
@@ -87,7 +87,7 @@ test('multi-level tiles across 256-entry boundary and superseded partial cleanup
     assert.ok(fs.existsSync(path.join(tmp, 'tile/entries/000')));
     assert.ok(fs.existsSync(path.join(tmp, 'tile/entries/001.p/2')));
 
-    const verified = verifyLogDir(tmp, { nowSec: 1780001000 });
+    const verified = await verifyLogDir(tmp, { nowSec: 1780001000 });
     assert.equal(verified.treeSize, 258);
 
     // Tampering with level-1 tile fails verification
@@ -96,7 +96,7 @@ test('multi-level tiles across 256-entry boundary and superseded partial cleanup
     const bad = Buffer.from(orig);
     bad[0] ^= 0xff;
     fs.writeFileSync(l1Path, bad);
-    assert.throws(() => verifyLogDir(tmp, { nowSec: 1780001000 }), /parent tile|hash tile|root/);
+    await assert.rejects(() => verifyLogDir(tmp, { nowSec: 1780001000 }), /parent tile|hash tile|root/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

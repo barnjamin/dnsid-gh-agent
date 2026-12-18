@@ -2,19 +2,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { parseTrustProfile } from '../src/dnsid.mjs';
 import {
-  computeEventID,
-  computeLifecycleStateHash,
-  parseTrustProfile,
-} from '../src/dnsid.mjs';
-import { canonicalizeJSONString } from '../src/jcs.mjs';
+  c2spEventId as computeEventID, stateHash as computeLifecycleStateHash,
+  canonicalJson as canonicalizeJSONString, parseSignedNoteVerifierKey as parseNoteVerifierKey,
+} from '@dnsid-ai/log-c2sp-tlog';
 import {
   NOTE_ALG_ED25519,
   base64UrlDecode,
   formatNoteVerifierKey,
   jwkThumbprint,
   loadPublicJWKFile,
-  parseNoteVerifierKey,
 } from '../src/keys.mjs';
 import { parsePolicyDocument, verifyCheckpointWithPolicy } from '../src/note.mjs';
 
@@ -100,6 +98,6 @@ test('derives valid C2SP verifier key from repo docs/.well-known/jwks.json', () 
   const vkey = formatNoteVerifierKey('pages.dnsid-gh.com/tlog', rawPub, NOTE_ALG_ED25519);
   const parsed = parseNoteVerifierKey(vkey);
   assert.equal(parsed.name, 'pages.dnsid-gh.com/tlog');
-  assert.deepEqual(parsed.rawPub, rawPub);
+  assert.deepEqual(Buffer.from(parsed.keyBytes), rawPub);
   assert.ok(fs.existsSync(path.join(repoRoot, 'docs/.nojekyll')));
 });

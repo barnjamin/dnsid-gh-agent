@@ -84,8 +84,8 @@ test('end-to-end CLI workflow with git commits and external keys', () => {
     // Prepare ISSUANCE, sign separately with entity & operational keys, append & commit
     const issFile = path.join(work, 'issuance.json');
     runTlog(['prepare', 'issuance', '--gi', 'dnsid-gh.com', '--ek', entityPubFile, '--ts', '1780000010', '--out', issFile], repoDir);
-    runTlog(['sign', '--in', issFile, '--role', 'ae', '--key', entityKeyFile], repoDir);
-    runTlog(['sign', '--in', issFile, '--role', 'op', '--key', opKeyFile], repoDir);
+    runTlog(['sign', '--in', issFile, '--role', 'ae', '--key', entityKeyFile, '--gi', 'dnsid-gh.com'], repoDir);
+    runTlog(['sign', '--in', issFile, '--role', 'op', '--key', opKeyFile, '--gi', 'dnsid-gh.com', '--ek', entityPubFile], repoDir);
     const app0 = runTlog(
       ['append', '--in', issFile, '--log-key', opKeyFile, '--witness-key', witnessKeyFile, '--ts', '1780000015', '--commit'],
       repoDir
