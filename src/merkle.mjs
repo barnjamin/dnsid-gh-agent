@@ -1,0 +1,220 @@
+import {
+  C2SP_ENTRIES_PER_BUNDLE, encodeEntryBundle as encode, parseEntryBundle, entryBundlePath, tilePath,
+  leafHash as hashLeaf, nodeHash as hashNode, merkleRootFromEntries, inclusionRoot,
+} from '@dnsid-ai/log-c2sp-tlog';
+
+export { verifyC2spConsistencyProof as verifyConsistencyProof } from '@dnsid-ai/log-c2sp-tlog';
+export const HASH_SIZE = 32;
+export const TILE_WIDTH = C2SP_ENTRIES_PER_BUNDLE;
+export const EMPTY_ROOT_HASH = Buffer.from(merkleRootFromEntries([]));
+export const leafHash = bytes => Buffer.from(hashLeaf(typeof bytes === 'string' ? Buffer.from(bytes) : bytes));
+export const nodeHash = (left, right) => Buffer.from(hashNode(left, right));
+
+/**
+ * RFC 6962 Section 2.1 Merkle Tree Hash over an array of 32-byte leaf/subtree hashes.
+ */
+export function merkleRoot(hashes) {
+  const n = hashes.length;
+  if (n === 0) return Buffer.from(EMPTY_ROOT_HASH);
+  if (n === 1) return Buffer.from(hashes[0]);
+  let split = 1;
+  while (split * 2 < n) {
+    split *= 2;
+  }
+  return nodeHash(merkleRoot(hashes.slice(0, split)), merkleRoot(hashes.slice(split)));
+}
+
+/**
+ * Format a tile index per c2sp.org/tlog-tiles:
+ *   0 -> "000", 67 -> "067", 1000 -> "x001/000", 1234067 -> "x001/x234/067"
+ */
+export function formatTileNumber(index) {
+  return tilePath('', 0, index).slice('/tile/0/'.length);
+}
+
+export function tileRelativePath(level, index, width = TILE_WIDTH) {
+  return tilePath('', level, index, width === TILE_WIDTH ? undefined : width).slice(1);
+}
+
+export function entryBundleRelativePath(index, width = TILE_WIDTH) {
+  return entryBundlePath('', index, width === TILE_WIDTH ? undefined : width).slice(1);
+}
+
+export function encodeEntryBundle(entries) {
+  if (!entries.length || entries.length > TILE_WIDTH) throw new Error('invalid entry bundle width');
+  return Buffer.from(encode(entries));
+}
+
+export function decodeEntryBundle(data) {
+  return parseEntryBundle(data).map(entry => Buffer.from(entry));
+}
+
+/**
+ * Compute all C2SP tile levels (level 0 = leaf hashes, level L > 0 = roots of full 256-hash tiles at level L-1).
+ * Returns array of levels; each level is an array of 32-byte Buffers.
+ */
+export function computeTileLevels(leafHashes) {
+  if (leafHashes.length === 0) return [];
+  const levels = [leafHashes.map((h) => Buffer.from(h))];
+  while (true) {
+    const prev = levels[levels.length - 1];
+    const fullCount = Math.floor(prev.length / TILE_WIDTH);
+    if (fullCount === 0) break;
+    const next = [];
+    for (let i = 0; i < fullCount; i++) {
+      next.push(merkleRoot(prev.slice(i * TILE_WIDTH, (i + 1) * TILE_WIDTH)));
+    }
+    levels.push(next);
+  }
+  return levels;
+}
+
+/**
+ * Compute expected tile descriptors for a tree of size `treeSize`:
+ *   [{ level, index, width, relPath }]
+ */
+export function expectedTilesForSize(treeSize) {
+  const result = [];
+  let available = treeSize;
+  let level = 0;
+  while (available > 0) {
+    const fullCount = Math.floor(available / TILE_WIDTH);
+    for (let i = 0; i < fullCount; i++) {
+      result.push({ level, index: i, width: TILE_WIDTH, relPath: tileRelativePath(level, i, TILE_WIDTH) });
+    }
+    const rem = available % TILE_WIDTH;
+    if (rem > 0) {
+      result.push({ level, index: fullCount, width: rem, relPath: tileRelativePath(level, fullCount, rem) });
+    }
+    available = fullCount;
+    level++;
+  }
+  return result;
+}
+
+/**
+ * Recompute Merkle root from tile reader (matching dnsid-go/log/c2sptlog/hash_tiles.go)
+ * and authenticate every referenced full tile against its parent level.
+ */
+export function verifyTilesAndComputeRoot(treeSize, readTile) {
+  if (treeSize === 0) {
+    return Buffer.from(EMPTY_ROOT_HASH);
+  }
+  const cache = new Map();
+
+  function fetchTile(level, index) {
+    const key = `${level}:${index}`;
+    if (cache.has(key)) return cache.get(key);
+    const available = Math.floor(treeSize / (TILE_WIDTH ** level));
+    const width = Math.min(TILE_WIDTH, available - index * TILE_WIDTH);
+    if (width < 1 || width > TILE_WIDTH) {
+      throw new Error(`merkle: invalid tile request level=${level} index=${index}`);
+    }
+    const raw = readTile(level, index, width);
+    if (!Buffer.isBuffer(raw) || raw.length !== width * HASH_SIZE) {
+      throw new Error(`merkle: tile level=${level} index=${index} width=${width} has invalid length`);
+    }
+    const hashes = [];
+    for (let i = 0; i < width; i++) {
+      hashes.push(Buffer.from(raw.subarray(i * HASH_SIZE, (i + 1) * HASH_SIZE)));
+    }
+    cache.set(key, hashes);
+    return hashes;
+  }
+
+  function rootForSize(size) {
+    if (size === 0) return Buffer.from(EMPTY_ROOT_HASH);
+    let root = null;
+    let remaining = size;
+    let level = 0;
+    while (remaining > 0) {
+      const width = remaining % TILE_WIDTH;
+      if (width !== 0) {
+        const hashes = fetchTile(level, Math.floor(remaining / TILE_WIDTH));
+        const nodes = hashes.slice(0, width);
+        if (root !== null) nodes.push(root);
+        root = merkleRoot(nodes);
+      }
+      remaining = Math.floor(remaining / TILE_WIDTH);
+      level++;
+    }
+    return root;
+  }
+
+  function authenticate(level, index) {
+    const available = Math.floor(treeSize / (TILE_WIDTH ** level));
+    if (available % TILE_WIDTH !== 0 && index === Math.floor(available / TILE_WIDTH)) {
+      return; // rightmost partial edge
+    }
+    const hashes = fetchTile(level, index);
+    const parentLevel = level + 1;
+    const parentIndex = Math.floor(index / TILE_WIDTH);
+    const parent = fetchTile(parentLevel, parentIndex);
+    const expected = merkleRoot(hashes);
+    if (!expected.equals(parent[index % TILE_WIDTH])) {
+      throw new Error(`merkle: tile level=${level} index=${index} does not match parent tile`);
+    }
+    authenticate(parentLevel, parentIndex);
+  }
+
+  const root = rootForSize(treeSize);
+  // Authenticate every tile at every level against its parent
+  const expected = expectedTilesForSize(treeSize);
+  for (const t of expected) {
+    fetchTile(t.level, t.index);
+  }
+  for (const t of expected) {
+    authenticate(t.level, t.index);
+  }
+  return root;
+}
+
+function validSizes(m, n) {
+  return Number.isSafeInteger(m) && Number.isSafeInteger(n) && m >= 0 && m <= n;
+}
+
+export function buildConsistencyProof(leaves, oldSize, newSize = leaves.length) {
+  if (!validSizes(oldSize, newSize) || newSize > leaves.length) throw new Error('invalid consistency proof sizes');
+  function subproof(start, m, n, known) {
+    if (m === n) return known ? [] : [merkleRoot(leaves.slice(start, start + n))];
+    let k = 1;
+    while (2 * k < n) k *= 2;
+    if (m <= k) {
+      return [...subproof(start, m, k, known), merkleRoot(leaves.slice(start + k, start + n))];
+    }
+    return [...subproof(start + k, m - k, n - k, false), merkleRoot(leaves.slice(start, start + k))];
+  }
+  return oldSize === 0 ? [] : subproof(0, oldSize, newSize, true);
+}
+
+/**
+ * Build RFC 6962 inclusion proof for `index` in a tree with `leafHashes`.
+ */
+export function buildInclusionProof(leafHashes, index) {
+  const size = leafHashes.length;
+  if (!Number.isSafeInteger(index) || index < 0 || index >= size) {
+    throw new Error(`merkle: index ${index} out of range for size ${size}`);
+  }
+  function subProof(m, slice) {
+    const n = slice.length;
+    if (n === 1) return [];
+    let k = 1;
+    while (k * 2 < n) k *= 2;
+    if (m < k) {
+      return [...subProof(m, slice.slice(0, k)), merkleRoot(slice.slice(k))];
+    }
+    return [...subProof(m - k, slice.slice(k)), merkleRoot(slice.slice(0, k))];
+  }
+  return subProof(index, leafHashes);
+}
+
+/**
+ * Verify an RFC 6962 inclusion proof for `leaf` at `index` against `(treeSize, expectedRoot)`.
+ */
+export function verifyInclusionProof(treeSize, expectedRoot, index, leaf, proofHashes) {
+  try {
+    return expectedRoot.equals(inclusionRoot(leaf, index, treeSize, proofHashes));
+  } catch {
+    return false;
+  }
+}
