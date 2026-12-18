@@ -1,6 +1,6 @@
 # dnsid-gh-agent
 
-GitHub Pages serves [agent.dnsid-gh.com](https://agent.dnsid-gh.com) from `main:/docs`. The site publishes the agent's [public keys](docs/.well-known/jwks.json), [status](docs/status.json), and [transparency log](docs/tlog/).
+GitHub Pages serves [agent.dnsid-gh.com](https://agent.dnsid-gh.com) from `main:/docs`. The agent publishes its [public keys](docs/.well-known/jwks.json) and [transparency log](docs/tlog/). The accountable entity publishes the [agent status](https://dnsid.dnsid-gh.com/status/agent.dnsid-gh.com.json).
 
 ## Verify the identity
 
@@ -24,4 +24,9 @@ Expect `VALID` and `ACTIVE`. See [how the log works](TLOG_DESIGN.md) for trust o
 
 ## TODO
 
-- [ ] Update `docs/status.json` in the same commit as a verified revocation or retirement. Set `lastTransitionAt` to the event time. Leave it unchanged on key rotation and witness refresh. Until then, update the file manually.
+- [ ] Design an independently operated GitHub Actions witness that complies with [C2SP tlog-witness](https://c2sp.org/tlog-witness). Compare polling with `repository_dispatch` for triggering submissions to `POST /add-checkpoint`.
+  - The witness owner controls the signing key and stores the last accepted checkpoint outside this repository.
+  - Before every signature, verify the log origin and signature against a pinned key. Reject smaller trees and same-size trees with different roots. Allow a timestamp refresh for the same size and root. For growth, require a valid Merkle consistency proof from the last accepted checkpoint.
+  - Serialize updates and persist the accepted checkpoint before returning a `cosignature/v1` signature. Handle HTTP 409 size mismatches by rebuilding the proof from the witness's reported size.
+  - Verify the cosignature before publication. Require the independent witness in the verifier policy and distribute its public key independently of this repository.
+- [ ] Update `dnsid-gh-entity/docs/status/agent.dnsid-gh.com.json` after a verified revocation or retirement. Set `lastTransitionAt` to the event time. Until automated, the entity must update this file manually.
